@@ -41,11 +41,11 @@ and belongs in a repository's own gate
   --list-rules  print every rule with its tier and the languages it decides, and exit
   --frontend    print the Python program that reads the trees, for a linter, and exit
   PATH...       check only these files instead of every tracked .nix, .sh, .bash, .py,
-                .yml, .yaml, .conf and .sieve file under DIR
+                .rs, .yml, .yaml, .conf and .sieve file under DIR
 
 The trees come from tree-sitter, through python3 and the tree_sitter_language_pack module:
 nix develop -c is where the pinned pair lives, and elsewhere it is the pip package of the
-same name. The nix, bash, python and yaml grammars must already be on disk, and nothing is
+same name. The nix, bash, python, rust and yaml grammars must already be on disk, and nothing is
 fetched. A .conf or .sieve file has no grammar in the pack and is read as lines — a comment
 is a line opening with #, a comment after code on a line is not seen, and the rules that
 need a tree are not decided there. A file .github/vendor.lock lists is another repository's
@@ -83,8 +83,8 @@ Errors:
   no-arabic      an Arabic or Hebrew letter, outside quotes and backticks
   dead-code      commented-out code: a Nix binding, or a dotted name alone in a list; a
                  shell assignment, or a command the file calls elsewhere, with no English
-                 word among its tokens; a Python statement. A `NAME ARGS -> what` line is
-                 a helper's signature, not code
+                 word among its tokens; a Python statement; a Rust item or statement with
+                 its terminator. A `NAME ARGS -> what` line is a helper's signature, not code
 Warnings:
   moment         a date beside found, fixed, added, removed, changed, since or as of, or
                  opening the comment; for now, temporarily, currently, as of. `valid until
@@ -131,7 +131,7 @@ no-cyrillic	error	all	a Cyrillic letter outside quotes and backticks
 no-cjk	error	all	a Han, kana or Hangul character outside quotes and backticks
 no-arabic	error	all	an Arabic or Hebrew letter outside quotes and backticks
 no-diacritics	warning	all	a Latin letter with a diacritic outside quotes and backticks
-dead-code	error	nix bash python	commented-out code
+dead-code	error	nix bash python rust	commented-out code
 moment	warning	all	a comment anchored to a moment rather than a reason
 decoration	warning	all	an emoji or symbol character used bare
 first-person	warning	all	we, our, let's, I as words
@@ -182,8 +182,15 @@ TREE = {
     ".py": "python",
     ".yml": "yaml",
     ".yaml": "yaml",
+    ".rs": "rust",
 }
 LINE_ONLY = {".conf", ".sieve"}
+
+# Rust names its comment nodes by shape, and has no `comment` supertype. A query that
+# asks for one node type keeps the other grammars unchanged
+COMMENT_QUERY = {
+    "rust": ["(line_comment) @c", "(block_comment) @c"],
+}
 
 # A word that no identifier would be, used to tell commented-out shell from English prose
 STOP = set(
@@ -373,6 +380,29 @@ def dead_python(text):
     return "-"
 
 
+def dead_rust(text):
+    """Rust: a statement or an item, told by its keyword and its terminator.
+
+    A bare path, a sentence and a doc comment are not code. The keyword is what separates
+    `let rows = read();` from `rows are read here`, and the terminator keeps prose that
+    opens with a keyword out.
+    """
+    body = text.strip()
+    if not body:
+        return "-"
+    head = body.split(None, 1)[0]
+    keyword = re.match(
+        r"^(pub\s+)?(async\s+)?(unsafe\s+)?(let|use|fn|struct|enum|impl|trait|mod|type|"
+        r"const|static|if|else|for|while|loop|match|return|break|continue|crate|super|self)\b",
+        body,
+    )
+    if not keyword:
+        return "-"
+    if not re.search(r"[;{}]\s*$", body):
+        return "-"
+    return "rust:" + head
+
+
 def dead_bash(text, called):
     """Shell: an assignment, or a command this file calls elsewhere, with no English.
 
@@ -415,8 +445,12 @@ def comments_from_tree(path, lang, src):
     tree = parser.parse(src)
     from tree_sitter import Query, QueryCursor
 
-    caps = QueryCursor(Query(lang_obj, "(comment) @c")).captures(tree.root_node)
-    nodes = sorted(caps.get("c", []), key=lambda n: (n.start_point[0], n.start_point[1]))
+    queries = COMMENT_QUERY.get(lang, ["(comment) @c"])
+    nodes = []
+    for query in queries:
+        caps = QueryCursor(Query(lang_obj, query)).captures(tree.root_node)
+        nodes.extend(caps.get("c", []))
+    nodes = sorted(nodes, key=lambda n: (n.start_point[0], n.start_point[1]))
     err = 0
     for n in walk(tree.root_node):
         if n.type == "ERROR" or n.is_missing:
@@ -501,6 +535,8 @@ def main(argv):
                 dead = dead_python(body)
             elif lang == "bash":
                 dead = dead_bash(body, called)
+            elif lang == "rust":
+                dead = dead_rust(body)
             else:
                 dead = "-"
             flat = body.replace("\t", " ")
@@ -648,6 +684,15 @@ CANON
 listen = 127.0.0.1
 CANON
 
+  cat >"$canon/lib.rs" <<'CANON'
+//! A library whose comments are held to the same rules.
+
+/// The reason the buffer is fixed: the peer reads exactly this many bytes.
+pub fn take(bytes: &[u8]) -> usize {
+    bytes.len()
+}
+CANON
+
   cat >"$canon/WORKAROUNDS.md" <<'CANON'
 # Workarounds
 
@@ -768,6 +813,11 @@ CANON
   d=$(copy script-quoted)
   plant "$d" module.nix "services.foo.enable" '  # the trigger "скилл" is matched by meaning'
   expect_quiet "$d" no-cyrillic "a foreign word quoted as the word being spoken of"
+
+  d=$(copy dead-rust)
+  plant "$d" lib.rs "    bytes.len()" "// let total = bytes.len();"
+  expect_red "$d" dead-code "a commented-out Rust statement"
+  expect_quiet "$canon" dead-code "a Rust doc comment and a reason"
 
   d=$(copy dead-nix)
   plant "$d" module.nix "services.foo.enable" "  # services.xserver.libinput.enable = true;"
@@ -898,7 +948,7 @@ try:
     from tree_sitter_language_pack import get_parser
 except Exception:
     raise SystemExit(1)
-for lang in ("nix", "bash", "python", "yaml"):
+for lang in ("nix", "bash", "python", "rust", "yaml"):
     try:
         get_parser(lang)
     except Exception:
@@ -933,7 +983,7 @@ if [[ -f "$root/.github/vendor.lock" ]]; then
   awk '!/^#/ && NF { print $1 }' "$root/.github/vendor.lock" |
     sed "s|^|$root/|" >"$work/vendored"
 fi
-grep -E '\.(nix|sh|bash|py|yml|yaml|conf|sieve)$' "$work/files.raw" |
+grep -E '\.(nix|sh|bash|py|rs|yml|yaml|conf|sieve)$' "$work/files.raw" |
   grep -v 'hardware-configuration\.nix$' |
   grep -vxFf "$work/vendored" >"$work/files.named" || :
 # A file that opens by saying a program wrote it is that program's output: its comments
